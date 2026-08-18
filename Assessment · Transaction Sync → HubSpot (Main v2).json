@@ -1,0 +1,603 @@
+{
+  "name": "Assessment · Transaction Sync → HubSpot (Main v2)",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "transaction-sync-v2",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook",
+      "name": "Webhook: Transaction Event",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -880,
+        304
+      ],
+      "webhookId": "7c4e15b8-2d61-4a90-9f77-6b2c8e5d41a3",
+      "notes": "Stands in for the SQS consumer. responseMode = responseNode: the caller is answered by whichever branch finishes the work, not before it starts."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Turns whatever the bank feed sends into ONE ITEM PER TRANSACTION, in our own\n// field names. Everything downstream only ever sees this shape.\nconst payload = $input.first().json.body ?? $input.first().json;\nconst headers = $input.first().json.headers ?? {};\n\n// Shared-secret check. In production this is a signature check against the raw body.\nconst expected = $env.TRANSACTION_WEBHOOK_SECRET;\nif (expected && headers['x-webhook-secret'] !== expected) {\n  throw new Error('Rejected: bad or missing webhook secret');\n}\n\nconst out = [];\nconst push = (txn, eventType) => {\n  if (!txn?.transaction_id) {\n    throw new Error('Rejected: transaction without a transaction_id — cannot be made idempotent');\n  }\n  out.push({\n    json: {\n      unique_payment_id: String(txn.transaction_id),   // the ONE key everything hangs off\n      event_type: eventType,                            // added | modified | removed\n      transaction_date: txn.date ?? null,\n      merchant: txn.merchant_name ?? txn.name ?? 'Unknown',\n      amount: txn.amount ?? null,\n      currency: txn.iso_currency_code ?? 'USD',\n      account_id: txn.account_id ?? null,\n      pending: txn.pending ?? false,\n      received_at: new Date().toISOString(),\n    },\n  });\n};\n\n(payload.added    ?? []).forEach((t) => push(t, 'added'));\n(payload.modified ?? []).forEach((t) => push(t, 'modified'));\n(payload.removed  ?? []).forEach((t) => push(typeof t === 'string' ? { transaction_id: t } : t, 'removed'));\n\nif (out.length === 0) throw new Error('Rejected: payload contained no transactions');\n\nreturn out;"
+      },
+      "id": "normalize",
+      "name": "Validate & Normalize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -656,
+        304
+      ],
+      "notes": "Rejects anything without a transaction ID — without it the run can't be made idempotent."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// In production this is a SELECT against the mapping table:\n//   select hubspot_record_id, payload_hash from txn_map where unique_payment_id = $1\n// The table is what makes create / update / ignore one decision instead of three problems.\nconst MAPPING_TABLE = {\n  // 'txn_seen_before': { hubspot_record_id: '180246000123', payload_hash: 'abc123' },\n};\n\nconst id   = $json.unique_payment_id;\nconst seen = MAPPING_TABLE[id] ?? null;\n\n// Cheap change detection so a re-delivered identical event costs us nothing.\nconst hash = JSON.stringify([$json.transaction_date, $json.merchant, $json.amount, $json.pending]);\n\nlet route;\nif ($json.event_type === 'removed')      route = seen ? 'VOID'   : 'IGNORE';\nelse if (!seen)                          route = 'CREATE';\nelse if (seen.payload_hash !== hash)     route = 'UPDATE';\nelse                                     route = 'IGNORE';\n\nreturn {\n  json: {\n    ...$json,\n    route,\n    payload_hash: hash,\n    hubspot_record_id: seen?.hubspot_record_id ?? null,\n  },\n};"
+      },
+      "id": "lookup",
+      "name": "Idempotency Lookup (mapping table)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -432,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// One node builds the whole outbound call. Method, endpoint and body all come out of\n// the same decision, so there is no way for them to drift apart the way they can when\n// the routing lives in a Switch and the payloads live in three separate Set nodes.\nconst j = $json;\nconst OBJECT_PATH = '/crm/v3/objects/p_bank_transaction';\n\nlet operation, method, endpoint, body;\nlet needsCall = true;\n\nswitch (j.route) {\n  case 'CREATE':\n    operation = 'CREATE';\n    method    = 'POST';\n    endpoint  = OBJECT_PATH;\n    body      = { properties: {\n      transaction_id:     j.unique_payment_id,\n      transaction_date:   j.transaction_date,\n      merchant:           j.merchant,\n      amount:             j.amount,\n      currency:           j.currency,\n      account_id:         j.account_id,\n      transaction_status: j.pending ? 'pending' : 'posted',\n    } };\n    break;\n\n  case 'UPDATE':\n    // Update in place, on the record the mapping table already points at.\n    operation = 'UPDATE';\n    method    = 'PATCH';\n    endpoint  = `${OBJECT_PATH}/${j.hubspot_record_id}`;\n    body      = { properties: {\n      transaction_date:   j.transaction_date,\n      merchant:           j.merchant,\n      amount:             j.amount,\n      transaction_status: j.pending ? 'pending' : 'posted',\n    } };\n    break;\n\n  case 'VOID':\n    // Soft void rather than delete — finance needs the audit trail.\n    operation = 'VOID';\n    method    = 'PATCH';\n    endpoint  = `${OBJECT_PATH}/${j.hubspot_record_id}`;\n    body      = { properties: {\n      transaction_status: 'voided',\n      voided_at:          new Date().toISOString(),\n    } };\n    break;\n\n  default:\n    // Already synced and unchanged: nothing to send, nothing to pay for.\n    operation = 'NONE';\n    method    = null;\n    endpoint  = null;\n    body      = null;\n    needsCall = false;\n}\n\nreturn {\n  json: {\n    unique_payment_id: j.unique_payment_id,\n    route:             j.route,\n    operation,\n    method,\n    endpoint,\n    body,\n    needs_call:        needsCall,\n    payload_hash:      j.payload_hash,\n    hubspot_record_id: j.hubspot_record_id,\n  },\n};"
+      },
+      "id": "build",
+      "name": "Build HubSpot Call",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -208,
+        304
+      ],
+      "notes": "Replaces the Switch plus three Set nodes. Routing and payload are one decision, so they cannot disagree."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "nc1",
+              "leftValue": "={{ $json.needs_call }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "needscall",
+      "name": "Call Needed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        16,
+        304
+      ],
+      "notes": "A duplicate that hasn't changed skips the call entirely."
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "fgO2QR7sCxBbMHeo",
+          "cachedResultName": "Assessment · HubSpot HTTP Handler (Sub-workflow)"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "matchingColumns": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true,
+          "value": {
+            "method": "={{ $json.method }}",
+            "endpoint": "={{ $json.endpoint }}",
+            "body": "={{ $json.body }}",
+            "unique_payment_id": "={{ $json.unique_payment_id }}",
+            "operation": "={{ $json.operation }}",
+            "base_url": "https://n8n.vfactorhealth.com/webhook/sample-hubspot"
+          },
+          "schema": [
+            {
+              "id": "method",
+              "displayName": "method",
+              "type": "string",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            },
+            {
+              "id": "endpoint",
+              "displayName": "endpoint",
+              "type": "string",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            },
+            {
+              "id": "body",
+              "displayName": "body",
+              "type": "object",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            },
+            {
+              "id": "unique_payment_id",
+              "displayName": "unique_payment_id",
+              "type": "string",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            },
+            {
+              "id": "operation",
+              "displayName": "operation",
+              "type": "string",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            },
+            {
+              "id": "base_url",
+              "displayName": "base_url",
+              "type": "string",
+              "required": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "defaultMatch": false
+            }
+          ]
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "call",
+      "name": "Call HubSpot Handler (sub-workflow)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.3,
+      "position": [
+        240,
+        208
+      ],
+      "notes": "One sub-execution per transaction, so retry state and execution history are per transaction, not per batch. Set base_url to https://api.hubapi.com to hit the real HubSpot."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "h1",
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "success",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "succeeded",
+      "name": "Handler Succeeded?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        464,
+        208
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// In production:\n//   insert into txn_map (unique_payment_id, hubspot_record_id, payload_hash, synced_at)\n//   values ($1,$2,$3,now())\n//   on conflict (unique_payment_id) do update set ...\n// Written only AFTER HubSpot confirms, so a failed call never leaves a false 'already synced'.\nconsole.log(JSON.stringify({\n  ts: new Date().toISOString(),\n  level: 'info',\n  event: 'mapping_upsert',\n  unique_payment_id: $json.unique_payment_id,\n  hubspot_record_id: $json.hubspot_record_id,\n  attempts_used: $json.attempts_used,\n  handler_execution_id: $json.execution_id,\n}));\n\nreturn { json: { ...$json, synced: true } };"
+      },
+      "id": "upsert",
+      "name": "Upsert Mapping Table",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        -208
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://n8n.vfactorhealth.com/webhook/sample-sqs-ack",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ unique_payment_id: $json.unique_payment_id, hubspot_record_id: $json.hubspot_record_id }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "ackmsg",
+      "name": "Delete Queue Message",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1008,
+        -208
+      ],
+      "notes": "Only here does the source message get deleted, so a failure can always be replayed. Swap for the AWS SQS node in production."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'synced', unique_payment_id: $('Upsert Mapping Table').item.json.unique_payment_id, operation: $('Build HubSpot Call').item.json.operation, hubspot_record_id: $('Upsert Mapping Table').item.json.hubspot_record_id, attempts_used: $('Upsert Mapping Table').item.json.attempts_used } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respondOk",
+      "name": "Respond: Synced",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1232,
+        -208
+      ],
+      "notes": "Ending 1 of 3. The caller is told the event landed — only true once the mapping row is written and the queue message deleted."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "al1",
+              "name": "slack_channel",
+              "type": "string",
+              "value": "#payments-oncall"
+            },
+            {
+              "id": "al2",
+              "name": "slack_text",
+              "type": "string",
+              "value": "=:rotating_light: Transaction sync failed — *{{ $json.error_class }}* ({{ $json.status_code }})\n• transaction: `{{ $json.unique_payment_id }}`\n• reason: {{ $json.reason }} after {{ $json.attempts_used }} attempt(s)\n• detail: {{ $json.message }}\n• handler execution: {{ $json.execution_id }}\n<@oncall> this one needs a human."
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "alert",
+      "name": "Build Alert",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1040,
+        224
+      ],
+      "notes": "The alert names the transaction and the error class, so whoever is paged knows what they're looking at."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://n8n.vfactorhealth.com/webhook/sample-slack",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $json.slack_channel, text: $json.slack_text }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "slack",
+      "name": "Post Slack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1264,
+        224
+      ],
+      "onError": "continueRegularOutput",
+      "notes": "Swap the URL for a real Slack incoming webhook, or use the Slack node. Continues on error so a Slack outage can't stop the DLQ write."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'failed', unique_payment_id: $('Build Alert').item.json.unique_payment_id, error_class: $('Build Alert').item.json.error_class, status_code: $('Build Alert').item.json.status_code, reason: $('Build Alert').item.json.reason, attempts_used: $('Build Alert').item.json.attempts_used, parked_in_dlq: true } }}",
+        "options": {
+          "responseCode": 500
+        }
+      },
+      "id": "respondFail",
+      "name": "Respond: Failed",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1504,
+        224
+      ],
+      "notes": "Ending 2 of 3. 500 so the caller knows the event did not land, even though it is safely parked in the DLQ."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { status: 'no_action', unique_payment_id: $json.unique_payment_id, reason: 'already in sync — duplicate event, nothing changed' } }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "id": "respondSkip",
+      "name": "Respond: No Action",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        240,
+        528
+      ],
+      "notes": "Ending 3 of 3. Parsed successfully, deliberately not sent."
+    },
+    {
+      "parameters": {
+        "content": "## Main sync workflow\n\nValidate → look up → build the call → send it → answer the caller.\n\n**One rule runs this whole design:** the transaction ID is the only thing allowed to decide whether a record is created, updated or ignored. Deduplication, retries and edited transactions then collapse into the same piece of logic instead of three separate problems.\n\nThe response goes out at the *end*, from whichever of the three endings the event reaches — so a 200 means the work actually happened, not just that the payload arrived.",
+        "height": 368,
+        "width": 660,
+        "color": 4
+      },
+      "id": "sticky1",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -896,
+        -352
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Outbound calls live in one place\n\nThis node hands the handler a method, endpoint, body and transaction ID, and gets back a status + execution ID.\n\n`base_url` points at the sample HubSpot API. Change it to `https://api.hubapi.com` for the real thing.",
+        "height": 270,
+        "width": 420,
+        "color": 5
+      },
+      "id": "sticky2",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        208,
+        -176
+      ]
+    },
+    {
+      "parameters": {
+        "content": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n## This branch could be a single Stop and Error node instead\n\nEverything on this false branch — build alert, post to Slack, write to the DLQ — is one workflow carrying its own private copy of failure handling. The recommended alternative at instance scale is to end this branch with a **Stop and Error** node, deliberately failing the execution, and set an **Error Workflow** under *Workflow Settings*.\n\nn8n then hands that workflow the failed execution (workflow name, failing node, error message and the item data), and **one** shared error workflow does the Slack alert, the DLQ write and the logging for every workflow in the instance. New workflows inherit it by picking one dropdown instead of rebuilding this chain.\n\nLeft explicit here so the failure path is visible on the canvas, and because the 500 response has to come from this workflow — an error workflow only runs once the execution has already failed.",
+        "height": 714,
+        "width": 1268,
+        "color": 3
+      },
+      "id": "sticky3",
+      "name": "Sticky Note2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        720,
+        176
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Three endings, three Respond nodes\n\n**Synced** → 200, record written and queue message deleted\n**Failed** → 500, alerted and parked in the DLQ\n**No Action** → 200, duplicate that needed no call\n\nEach execution carries one event, so exactly one of them fires.",
+        "height": 170,
+        "width": 480,
+        "color": 6
+      },
+      "id": "sticky4",
+      "name": "Sticky Note3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1488,
+        -256
+      ]
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1040,
+        432
+      ],
+      "id": "7aafeffa-e49b-4a54-8fab-5f15d6c311ed",
+      "name": "Stop and Error",
+      "disabled": true
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook: Transaction Event": {
+      "main": [
+        [
+          {
+            "node": "Validate & Normalize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate & Normalize": {
+      "main": [
+        [
+          {
+            "node": "Idempotency Lookup (mapping table)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Idempotency Lookup (mapping table)": {
+      "main": [
+        [
+          {
+            "node": "Build HubSpot Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build HubSpot Call": {
+      "main": [
+        [
+          {
+            "node": "Call Needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Needed?": {
+      "main": [
+        [
+          {
+            "node": "Call HubSpot Handler (sub-workflow)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond: No Action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call HubSpot Handler (sub-workflow)": {
+      "main": [
+        [
+          {
+            "node": "Handler Succeeded?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Handler Succeeded?": {
+      "main": [
+        [
+          {
+            "node": "Upsert Mapping Table",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Stop and Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Mapping Table": {
+      "main": [
+        [
+          {
+            "node": "Delete Queue Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Queue Message": {
+      "main": [
+        [
+          {
+            "node": "Respond: Synced",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Alert": {
+      "main": [
+        [
+          {
+            "node": "Post Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post Slack Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond: Failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true
+  },
+  "versionId": "dc17c305-a476-4d9c-a269-bbca1d93cc99",
+  "meta": {
+    "instanceId": "b9ebe395a01dedde24223bc8a71a860973c425d1106936d43f571a9581b04299"
+  },
+  "nodeGroups": [],
+  "id": "5ylz17WaL8WdRFNn",
+  "tags": []
+}

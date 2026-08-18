@@ -1,0 +1,740 @@
+{
+  "name": "Assessment · HubSpot HTTP Handler (Sub-workflow)",
+  "nodes": [
+    {
+      "parameters": {
+        "workflowInputs": {
+          "values": [
+            {
+              "name": "method"
+            },
+            {
+              "name": "endpoint"
+            },
+            {
+              "name": "body",
+              "type": "object"
+            },
+            {
+              "name": "unique_payment_id"
+            },
+            {
+              "name": "operation"
+            },
+            {
+              "name": "base_url"
+            }
+          ]
+        }
+      },
+      "id": "trigger",
+      "name": "When Called by Main Workflow",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -624,
+        304
+      ],
+      "notes": "Every outbound call to HubSpot enters here. The caller never talks to HubSpot directly."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "p1",
+              "name": "attempt",
+              "type": "number",
+              "value": "={{ ($json.attempt || 0) + 1 }}"
+            },
+            {
+              "id": "p2",
+              "name": "method",
+              "type": "string",
+              "value": "={{ $json.method }}"
+            },
+            {
+              "id": "p3",
+              "name": "endpoint",
+              "type": "string",
+              "value": "={{ $json.endpoint }}"
+            },
+            {
+              "id": "p4",
+              "name": "body",
+              "type": "object",
+              "value": "={{ $json.body }}"
+            },
+            {
+              "id": "p5",
+              "name": "unique_payment_id",
+              "type": "string",
+              "value": "={{ $json.unique_payment_id }}"
+            },
+            {
+              "id": "p6",
+              "name": "operation",
+              "type": "string",
+              "value": "={{ $json.operation }}"
+            },
+            {
+              "id": "p7",
+              "name": "base_url",
+              "type": "string",
+              "value": "={{ $json.base_url || 'https://n8n.vfactorhealth.com/webhook/sample-hubspot' }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "prepare",
+      "name": "Prepare Call",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        -400,
+        304
+      ],
+      "notes": "Retries loop back here, so `attempt` is always the current attempt number."
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.method }}",
+        "url": "={{ $json.base_url.includes('hubapi.com') ? $json.base_url + $json.endpoint : $json.base_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Idempotency-Key",
+              "value": "={{ $json.unique_payment_id }}"
+            },
+            {
+              "name": "X-Target-Path",
+              "value": "={{ $json.endpoint }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "http",
+      "name": "HubSpot API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        -176,
+        304
+      ],
+      "retryOnFail": false,
+      "onError": "continueRegularOutput",
+      "notes": "Points at the sample HubSpot endpoint. For production set base_url to https://api.hubapi.com (the URL expression then appends the path) and switch Authentication to Predefined Credential Type -> HubSpot App Token.\n\nneverError + fullResponse: the status code arrives as DATA so we can classify it instead of it throwing. Node-level retry is off; retries are decided by the classifier."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// \"The API failed\" is not one thing. A 429 and a 400 need opposite handling:\n// one should be retried, the other will fail forever no matter how many times we try.\nconst res  = $json;\nconst call = $('Prepare Call').last().json;\n\nconst status  = res.statusCode ?? null;\nconst body    = res.body    ?? {};\nconst headers = res.headers ?? {};\n\nlet outcome, errorClass, message, retryAfter = 0;\n\nif (status === null) {\n  // No HTTP status at all: DNS failure, timeout, socket reset.\n  outcome = 'retryable';  errorClass = 'network_error';\n  message = res.error?.message || 'No response from HubSpot (timeout / network)';\n\n} else if (status >= 200 && status < 300) {\n  outcome = 'success';    errorClass = 'none';\n  message = 'OK';\n\n} else if (status === 409) {\n  // The record already exists, so an earlier attempt actually landed and we only\n  // lost the response. This is the idempotency guarantee paying off — not an error.\n  outcome = 'success';    errorClass = 'duplicate_ignored';\n  message = 'Record already exists — treated as success (idempotent)';\n\n} else if (status === 429) {\n  outcome = 'retryable';  errorClass = 'rate_limited';\n  retryAfter = Number(headers['retry-after'] ?? 0);\n  message = 'HubSpot rate limit hit — backing off';\n\n} else if (status >= 500) {\n  outcome = 'retryable';  errorClass = 'server_error';\n  message = `HubSpot server error (${status})`;\n\n} else if (status === 401 || status === 403) {\n  // Token expired or scope missing. Retrying changes nothing; a human must act.\n  outcome = 'permanent';  errorClass = 'auth_error';\n  message = `Auth failure (${status}) — token expired or missing scope`;\n\n} else if (status === 404) {\n  // On an update/void this means our mapping row points at a record that is gone.\n  outcome = 'permanent';  errorClass = 'not_found';\n  message = 'Record not found in HubSpot — mapping row is stale';\n\n} else if (status === 400 || status === 422) {\n  outcome = 'permanent';  errorClass = 'validation_error';\n  message = body?.message || 'HubSpot rejected the payload';\n\n} else {\n  outcome = 'retryable';  errorClass = 'unknown';\n  message = `Unhandled status ${status}`;\n}\n\nreturn {\n  json: {\n    outcome,\n    error_class: errorClass,\n    status_code: status,\n    message,\n    retry_after_seconds: retryAfter,\n    attempt: call.attempt,\n    unique_payment_id: call.unique_payment_id,\n    operation: call.operation,\n    method: call.method,\n    endpoint: call.endpoint,\n    body: call.body,\n    base_url: call.base_url,\n    hubspot_record_id: body?.id ?? null,\n    response_body: body,\n  },\n};"
+      },
+      "id": "classify",
+      "name": "Classify Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        48,
+        304
+      ],
+      "notes": "Maps HTTP status -> outcome (success / retryable / permanent) + a named error class."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// One line per attempt, keyed on the transaction ID, so a failure can be traced\n// end to end without opening every execution by hand.\nconsole.log(JSON.stringify({\n  ts: new Date().toISOString(),\n  level: $json.outcome === 'success' ? 'info' : 'warn',\n  execution_id: $execution.id,\n  unique_payment_id: $json.unique_payment_id,\n  operation: $json.operation,\n  attempt: $json.attempt,\n  status_code: $json.status_code,\n  error_class: $json.error_class,\n  message: $json.message,\n}));\n\nreturn { json: $json };"
+      },
+      "id": "log",
+      "name": "Structured Log",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        272,
+        304
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "r1",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "success",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "success"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "r2",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "retryable",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "retryable (429 / 5xx / network)"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "conditions": [
+                  {
+                    "id": "r3",
+                    "leftValue": "={{ $json.outcome }}",
+                    "rightValue": "permanent",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "permanent (401 / 403 / 400 / 404)"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "route",
+      "name": "Route by Outcome",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        480,
+        288
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a1",
+              "leftValue": "={{ $json.attempt }}",
+              "rightValue": 5,
+              "operator": {
+                "type": "number",
+                "operation": "lt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "attempts",
+      "name": "Attempts Left?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        752,
+        304
+      ],
+      "notes": "5 attempts, then stop. Endless retrying is just a slower outage."
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.retry_after_seconds > 0 ? $json.retry_after_seconds : Math.min(Math.pow(2, $json.attempt), 60) }}"
+      },
+      "id": "backoff",
+      "name": "Exponential Backoff",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        992,
+        288
+      ],
+      "webhookId": "b7c1a9f0-0a1e-4a4e-9c2a-3f0d5a6b7c8d",
+      "notes": "Honours HubSpot's Retry-After when it sends one, otherwise 2^attempt seconds capped at 60."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "s1",
+              "name": "status",
+              "type": "string",
+              "value": "success"
+            },
+            {
+              "id": "s2",
+              "name": "error_class",
+              "type": "string",
+              "value": "={{ $json.error_class }}"
+            },
+            {
+              "id": "s3",
+              "name": "status_code",
+              "type": "number",
+              "value": "={{ $json.status_code }}"
+            },
+            {
+              "id": "s4",
+              "name": "attempts_used",
+              "type": "number",
+              "value": "={{ $json.attempt }}"
+            },
+            {
+              "id": "s5",
+              "name": "unique_payment_id",
+              "type": "string",
+              "value": "={{ $json.unique_payment_id }}"
+            },
+            {
+              "id": "s6",
+              "name": "hubspot_record_id",
+              "type": "string",
+              "value": "={{ $json.hubspot_record_id }}"
+            },
+            {
+              "id": "s7",
+              "name": "execution_id",
+              "type": "string",
+              "value": "={{ $execution.id }}"
+            },
+            {
+              "id": "s8",
+              "name": "escalate",
+              "type": "boolean",
+              "value": "={{ false }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "ok",
+      "name": "Return: Success",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        928,
+        -48
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "e1",
+              "name": "status",
+              "type": "string",
+              "value": "failed"
+            },
+            {
+              "id": "e2",
+              "name": "reason",
+              "type": "string",
+              "value": "retries_exhausted"
+            },
+            {
+              "id": "e3",
+              "name": "error_class",
+              "type": "string",
+              "value": "={{ $json.error_class }}"
+            },
+            {
+              "id": "e4",
+              "name": "status_code",
+              "type": "number",
+              "value": "={{ $json.status_code }}"
+            },
+            {
+              "id": "e5",
+              "name": "message",
+              "type": "string",
+              "value": "={{ $json.message }}"
+            },
+            {
+              "id": "e6",
+              "name": "attempts_used",
+              "type": "number",
+              "value": "={{ $json.attempt }}"
+            },
+            {
+              "id": "e7",
+              "name": "unique_payment_id",
+              "type": "string",
+              "value": "={{ $json.unique_payment_id }}"
+            },
+            {
+              "id": "e8",
+              "name": "execution_id",
+              "type": "string",
+              "value": "={{ $execution.id }}"
+            },
+            {
+              "id": "e9",
+              "name": "escalate",
+              "type": "boolean",
+              "value": "={{ true }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "exhausted",
+      "name": "Return: Retries Exhausted",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        992,
+        464
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "f1",
+              "name": "status",
+              "type": "string",
+              "value": "failed"
+            },
+            {
+              "id": "f2",
+              "name": "reason",
+              "type": "string",
+              "value": "permanent_error"
+            },
+            {
+              "id": "f3",
+              "name": "error_class",
+              "type": "string",
+              "value": "={{ $json.error_class }}"
+            },
+            {
+              "id": "f4",
+              "name": "status_code",
+              "type": "number",
+              "value": "={{ $json.status_code }}"
+            },
+            {
+              "id": "f5",
+              "name": "message",
+              "type": "string",
+              "value": "={{ $json.message }}"
+            },
+            {
+              "id": "f6",
+              "name": "attempts_used",
+              "type": "number",
+              "value": "={{ $json.attempt }}"
+            },
+            {
+              "id": "f7",
+              "name": "unique_payment_id",
+              "type": "string",
+              "value": "={{ $json.unique_payment_id }}"
+            },
+            {
+              "id": "f8",
+              "name": "execution_id",
+              "type": "string",
+              "value": "={{ $execution.id }}"
+            },
+            {
+              "id": "f9",
+              "name": "escalate",
+              "type": "boolean",
+              "value": "={{ true }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "permanent",
+      "name": "Return: Permanent Failure",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        880,
+        720
+      ],
+      "notes": "No retry: a 400 or a 401 will fail exactly the same way on attempt 5."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "rt1",
+              "name": "handler_finished_at",
+              "type": "string",
+              "value": "={{ $now.toISO() }}"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "return",
+      "name": "Return to Main Workflow",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1376,
+        560
+      ],
+      "notes": "Single return point: whichever branch ran, the caller gets the same shape back."
+    },
+    {
+      "parameters": {
+        "content": "## HubSpot HTTP handler — every outbound call goes through here\n\nThe main workflow never calls HubSpot directly. It hands this workflow a **method, endpoint, body and transaction ID**, and gets back a **status + execution ID**.\n\nOne place owns retries, backoff and error classification, and one execution list shows exactly which call failed and why.",
+        "height": 200,
+        "width": 640,
+        "color": 4
+      },
+      "id": "sticky1",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -656,
+        64
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Errors are not all the same\n\n**retryable** — 429 (backoff, honour `Retry-After`), 5xx, timeouts. Retry up to 5x.\n**permanent** — 401/403 (token/scope), 400/422 (bad payload), 404 (stale mapping). Escalate immediately; retrying is pure noise.\n**success** — 2xx, and 409, because a duplicate means an earlier attempt already landed.\n\nEvery retry reuses the same `X-Idempotency-Key`, so a retry can never create a second record.",
+        "height": 200,
+        "width": 660,
+        "color": 3
+      },
+      "id": "sticky2",
+      "name": "Sticky Note1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        448,
+        64
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "When Called by Main Workflow": {
+      "main": [
+        [
+          {
+            "node": "Prepare Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Call": {
+      "main": [
+        [
+          {
+            "node": "HubSpot API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HubSpot API": {
+      "main": [
+        [
+          {
+            "node": "Classify Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Response": {
+      "main": [
+        [
+          {
+            "node": "Structured Log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Structured Log": {
+      "main": [
+        [
+          {
+            "node": "Route by Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Outcome": {
+      "main": [
+        [
+          {
+            "node": "Return: Success",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Attempts Left?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return: Permanent Failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Attempts Left?": {
+      "main": [
+        [
+          {
+            "node": "Exponential Backoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Return: Retries Exhausted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Exponential Backoff": {
+      "main": [
+        [
+          {
+            "node": "Prepare Call",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return: Success": {
+      "main": [
+        [
+          {
+            "node": "Return to Main Workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return: Retries Exhausted": {
+      "main": [
+        [
+          {
+            "node": "Return to Main Workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Return: Permanent Failure": {
+      "main": [
+        [
+          {
+            "node": "Return to Main Workflow",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "saveExecutionProgress": true
+  },
+  "versionId": "2a5d0698-3887-4c22-a38e-d20c3e36c5de",
+  "meta": {
+    "instanceId": "b9ebe395a01dedde24223bc8a71a860973c425d1106936d43f571a9581b04299"
+  },
+  "nodeGroups": [],
+  "id": "fgO2QR7sCxBbMHeo",
+  "tags": []
+}
